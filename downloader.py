@@ -17,7 +17,8 @@ from state import (
     retry_downloads,
     submit_task,
     get_user_mode,
-    set_user_mode
+    set_user_mode,
+    upload_semaphore
 )
 from logger import setup_logger
 from config import get_cookie_file
@@ -154,44 +155,56 @@ def send_media(client, chat_id, media, title, progress=None, task_id=""):
     """
     Sends media as video when possible, with automatic fallback to document
     if video stream headers or formatting cannot be sent as video.
+    Limits concurrent uploads via upload_semaphore.
     """
-    logger.debug(f"[{task_id}] Attempting client.send_video for '{title}' (media={type(media).__name__})...")
-    try:
-        res = client.send_video(
-            chat_id=chat_id,
-            video=media,
-            caption=title,
-            progress=progress
-        )
-        logger.info(f"[{task_id}] Successfully sent media as video.")
-        return res
-    except Exception as video_err:
-        logger.warning(
-            f"[{task_id}] send_video failed with error ({video_err}). Falling back to send_document...",
-            exc_info=True
-        )
-        # If media was a PipelinedFile, close it and wait for full download to finish before sending as document
-        if isinstance(media, PipelinedFile):
-            doc_path = media.file_path
-            media.close()
-            logger.info(f"[{task_id}] Waiting for download to finish on disk before sending document fallback...")
-            while not media.download_state.get("finished"):
-                if media.download_state.get("cancelled") or media.download_state.get("error"):
-                    raise Exception(media.download_state.get("error") or "Download cancelled by user")
-                time.sleep(0.2)
-            doc_media = doc_path
-        else:
-            doc_media = getattr(media, "file_path", media)
+    acquired = upload_semaphore.acquire(blocking=False)
+    if not acquired:
+        logger.info(f"[{task_id}] Upload queued (max concurrent uploads reached)...")
+        while not upload_semaphore.acquire(timeout=0.5):
+            if task_id and active_tasks.get(task_id, {}).get("cancelled"):
+                logger.warning(f"[{task_id}] Upload cancelled while waiting in queue.")
+                raise Exception("Download cancelled by user")
 
-        logger.debug(f"[{task_id}] Attempting client.send_document with '{doc_media}'...")
-        res = client.send_document(
-            chat_id=chat_id,
-            document=doc_media,
-            caption=title,
-            progress=progress
-        )
-        logger.info(f"[{task_id}] Successfully sent media as document fallback.")
-        return res
+    try:
+        logger.debug(f"[{task_id}] Attempting client.send_video for '{title}' (media={type(media).__name__})...")
+        try:
+            res = client.send_video(
+                chat_id=chat_id,
+                video=media,
+                caption=title,
+                progress=progress
+            )
+            logger.info(f"[{task_id}] Successfully sent media as video.")
+            return res
+        except Exception as video_err:
+            logger.warning(
+                f"[{task_id}] send_video failed with error ({video_err}). Falling back to send_document...",
+                exc_info=True
+            )
+            # If media was a PipelinedFile, close it and wait for full download to finish before sending as document
+            if isinstance(media, PipelinedFile):
+                doc_path = media.file_path
+                media.close()
+                logger.info(f"[{task_id}] Waiting for download to finish on disk before sending document fallback...")
+                while not media.download_state.get("finished"):
+                    if media.download_state.get("cancelled") or media.download_state.get("error"):
+                        raise Exception(media.download_state.get("error") or "Download cancelled by user")
+                    time.sleep(0.2)
+                doc_media = doc_path
+            else:
+                doc_media = getattr(media, "file_path", media)
+
+            logger.debug(f"[{task_id}] Attempting client.send_document with '{doc_media}'...")
+            res = client.send_document(
+                chat_id=chat_id,
+                document=doc_media,
+                caption=title,
+                progress=progress
+            )
+            logger.info(f"[{task_id}] Successfully sent media as document fallback.")
+            return res
+    finally:
+        upload_semaphore.release()
 
 
 def render_format_selector(link_id, user_id=None):
@@ -398,7 +411,7 @@ def run_download_task(client, chat_id, task_id, link, format_id, title, task_fol
     def async_edit_status(text, reply_markup=None, force=False):
         nonlocal is_editing
         now = time.time()
-        if not force and (now - progress_tracking['last_update'] < 1.5):
+        if not force and (now - progress_tracking['last_update'] < 5.0):
             return
 
         with edit_lock:
@@ -412,7 +425,12 @@ def run_download_task(client, chat_id, task_id, link, format_id, title, task_fol
             nonlocal is_editing
             try:
                 status_msg.edit_text(text, reply_markup=reply_markup)
-            except (FloodWait, MessageNotModified):
+            except FloodWait as fw:
+                progress_tracking['last_update'] = max(
+                    progress_tracking['last_update'],
+                    time.time() + getattr(fw, 'value', 10)
+                )
+            except MessageNotModified:
                 pass
             except Exception as edit_err:
                 logger.debug(f"[{task_id}] Progress edit notice: {edit_err}")
@@ -706,8 +724,11 @@ def run_download_task(client, chat_id, task_id, link, format_id, title, task_fol
                     upload_state['last_log_quarter'] = q
                     logger.info(f"[{task_id}] Normal upload: {percent:.1f}% ({format_size(current)}/{format_size(total)})")
 
-                if upload_state['last_update'] != 0 and time_diff < 1.0 and percent_diff < 5.0 and current != total:
+                if upload_state['last_update'] != 0 and time_diff < 5.0 and current != total:
                     return
+
+                upload_state['last_update'] = now
+                upload_state['last_percent'] = percent
 
                 elapsed = now - upload_state['start_time']
                 speed = current / elapsed if elapsed > 0 else 0
@@ -730,6 +751,8 @@ def run_download_task(client, chat_id, task_id, link, format_id, title, task_fol
             logger.info(f"[{task_id}] Uploading media to Telegram...")
             send_media(client, chat_id, full_path, title, progress=upload_progress_hook, task_id=task_id)
 
+        should_cleanup = True
+
         # Cleanup notification
         try:
             status_msg.edit_text(f"✅ **Completed:** {title[:40]}")
@@ -741,6 +764,7 @@ def run_download_task(client, chat_id, task_id, link, format_id, title, task_fol
 
     except Exception as e:
         if "Download cancelled by user" in str(e):
+            should_cleanup = True
             logger.info(f"[{task_id}] Task cancelled cleanly by user.")
         else:
             logger.exception(f"[{task_id}] CRITICAL: Download task failed: {e}")
@@ -774,9 +798,12 @@ def run_download_task(client, chat_id, task_id, link, format_id, title, task_fol
             except Exception as edit_err:
                 logger.error(f"[{task_id}] Failed to edit error message: {edit_err}", exc_info=True)
     finally:
-        shutil.rmtree(task_folder, ignore_errors=True)
+        if locals().get("should_cleanup", False):
+            shutil.rmtree(task_folder, ignore_errors=True)
+            logger.debug(f"[{task_id}] Task cleanup complete: removed folder '{task_folder}'")
+        else:
+            logger.info(f"[{task_id}] Keeping folder '{task_folder}' because upload did not complete.")
         active_tasks.pop(task_id, None)
-        logger.debug(f"[{task_id}] Task cleanup complete: removed folder '{task_folder}'")
 
 
 def start_download_from_retry(client, chat_id, retry_id, callback_message=None, user_id=None):

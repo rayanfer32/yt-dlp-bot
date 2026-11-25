@@ -1,11 +1,13 @@
+import threading
 from concurrent.futures import ThreadPoolExecutor
-from config import MAX_CONCURRENT_DOWNLOADS
+from config import MAX_CONCURRENT_DOWNLOADS, MAX_CONCURRENT_UPLOADS
 from logger import setup_logger
 
 logger = setup_logger("state")
 
 # Thread pool executor for concurrent downloads
 executor = ThreadPoolExecutor(max_workers=MAX_CONCURRENT_DOWNLOADS)
+upload_semaphore = threading.Semaphore(MAX_CONCURRENT_UPLOADS)
 
 
 def submit_task(fn, *args, **kwargs):

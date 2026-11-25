@@ -11,6 +11,7 @@ API_HASH = os.getenv("API_HASH") or None
 BOT_TOKEN = os.getenv("BOT_TOKEN") or None
 APP_TITLE = os.getenv("APP_TITLE") or "yt_dlp_bot"
 MAX_CONCURRENT_DOWNLOADS = int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "5"))
+MAX_CONCURRENT_UPLOADS = int(os.getenv("MAX_CONCURRENT_UPLOADS", "2"))
 DEFAULT_MODE = os.getenv("DEFAULT_MODE", "normal").lower()
 LOG_LEVEL = os.getenv("LOG_LEVEL", "DEBUG").upper()
 
