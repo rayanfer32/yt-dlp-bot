@@ -1,0 +1,833 @@
+From b76ba6c43fae3301d755b65090606bae33159329 Mon Sep 17 00:00:00 2001
+From: rayanffer <84654621+rayanffer@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 20:14:49 +0000
+Subject: [PATCH] feat: runtime yt-dlp proxy list and /getfile local uploads
+
+- proxies.py: persisted proxy list with /proxy add|remove|list, round-robin
+  selection and credential redaction
+- downloader.py: apply proxy per attempt with failover to the next proxy and
+  finally a direct connection, for both info extraction and downloads;
+  send_local_file() picks video/audio/photo by extension with document fallback
+- handlers.py: /proxy and /getfile commands, progress bar, 2GB guard, path
+  validation; commands are no longer parsed as media links
+- config.py: PROXIES_FILE and MAX_PROXY_ATTEMPTS; ALLOWED_IDS now fails closed
+- docs: README and .env.example updated; proxies.txt gitignored
+---
+ .env.example  |   9 ++-
+ .gitignore    |   5 +-
+ README.md     |  18 ++++-
+ config.py     |  15 +++-
+ downloader.py | 184 +++++++++++++++++++++++++++++++++++++++++---
+ handlers.py   | 208 +++++++++++++++++++++++++++++++++++++++++++++++++-
+ proxies.py    | 177 ++++++++++++++++++++++++++++++++++++++++++
+ 7 files changed, 596 insertions(+), 20 deletions(-)
+ create mode 100644 proxies.py
+
+diff --git a/.env.example b/.env.example
+index bd36c27..89613fe 100644
+--- a/.env.example
++++ b/.env.example
+@@ -8,7 +8,8 @@ BOT_TOKEN=
+ # App / Session Name (optional)
+ APP_TITLE=yt_dlp_bot
+ 
+-# Allowed Telegram User IDs (optional, comma-separated)
++# Allowed Telegram User IDs (comma-separated)
++# Required: if this is empty, NOBODY can use the bot.
+ # ALLOWED_IDS=12345678,87654321
+ ALLOWED_IDS=
+ 
+@@ -17,3 +18,9 @@ MAX_CONCURRENT_DOWNLOADS=5
+ 
+ # Optional Cookies File path (default: cookies.txt if present)
+ # COOKIES_FILE=cookies.txt
++
++# Proxy list file for yt-dlp (managed at runtime with /proxy in Telegram)
++# PROXIES_FILE=proxies.txt
++
++# How many proxies to try round-robin before falling back to a direct connection
++MAX_PROXY_ATTEMPTS=3
+diff --git a/.gitignore b/.gitignore
+index 3e9a834..dac356d 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -19,4 +19,7 @@ downloads/
+ # Log files
+ *.log
+ 
+-cookies.txt
+\ No newline at end of file
++cookies.txt
++
++# Runtime-managed proxy list (may contain credentials)
++proxies.txt
+\ No newline at end of file
+diff --git a/README.md b/README.md
+index d2f0bfd..7e5b761 100644
+--- a/README.md
++++ b/README.md
+@@ -28,9 +28,17 @@ A fast, feature-rich Telegram video downloader bot powered by [Pyrogram](https:/
+   - **🔄 Retry** & **✏️ Rename & Retry** callback buttons on any download errors.
+ - 🛑 **Interactive Cancel Button**:
+   - Cancel ongoing downloads on demand with a single tap.
++- 🌐 **Runtime Proxy List for yt-dlp**:
++  - Manage proxies from Telegram with `/proxy add|remove|list`; the list is saved to `proxies.txt` and survives restarts.
++  - Supports `http`, `https`, `socks4`, `socks4a`, `socks5` and `socks5h`, with optional `user:pass@` credentials.
++  - Downloads pick proxies round-robin, retry the next one on failure (up to `MAX_PROXY_ATTEMPTS`), then fall back to a direct connection.
++- 📁 **Upload Files Already on the Server**:
++  - `/getfile /home/user/file.mp4` sends a local file straight to the chat.
++  - The media type is detected from the extension (video / audio / photo) with a document fallback, and a live progress bar is shown.
++  - The source file is never modified, moved or deleted.
+ - 🔒 **User Whitelist / Access Control**:
+-  - Optional `ALLOWED_IDS` setting to restrict bot access to specified Telegram User IDs.
+-  - Open to all users if left blank.
++  - `ALLOWED_IDS` restricts bot access to the listed Telegram User IDs.
++  - Fail closed: if `ALLOWED_IDS` is empty, nobody can use the bot.
+ - 🟢 **Startup Readiness Notification**:
+   - Sends a `🟢 Bot started successfully` ping to authorized users when the bot goes online.
+ - 🧹 **Automatic Cleanup & Size Safety**:
+@@ -111,10 +119,12 @@ uv run main.py
+ | `API_HASH` | **Yes** | Telegram App API Hash from [my.telegram.org](https://my.telegram.org). |
+ | `BOT_TOKEN` | **Yes** | Telegram Bot Token from [@BotFather](https://t.me/BotFather). |
+ | `APP_TITLE` | No | Pyrogram session file name (default: `yt_dlp_bot`). |
+-| `ALLOWED_IDS`| No | Comma-separated list of Telegram user IDs permitted to use the bot. |
++| `ALLOWED_IDS`| **Yes** | Comma-separated list of Telegram user IDs permitted to use the bot. **If empty, nobody can use the bot.** |
+ | `MAX_CONCURRENT_DOWNLOADS` | No | Number of downloads permitted to run in parallel (default: `5`). |
+ | `DEFAULT_MODE` | No | Default download/upload mode: `stream` (parallel) or `normal` (sequential) (default: `normal`). |
+ | `COOKIES_FILE` | No | Path to cookies file (default: `cookies.txt` in project root if present). |
++| `PROXIES_FILE` | No | Path to the yt-dlp proxy list (default: `proxies.txt` in project root). Managed at runtime with `/proxy`. |
++| `MAX_PROXY_ATTEMPTS` | No | How many proxies to try round-robin before falling back to a direct connection (default: `3`). |
+ 
+ ---
+ 
+@@ -129,6 +139,8 @@ uv run main.py
+ 7. The bot uploads the video directly into the chat with the original video title as caption, then cleans up temporary files.
+ 8. **Edit Caption**: Reply to any sent video with `/caption <new caption>` to instantly update its caption.
+ 9. **Rename**: Tap **✏️ Rename** on any format selection message or send `/rename <new filename>` to customize the filename before downloading.
++10. **Local files**: `/getfile /home/user/file.mp4` uploads a file that is already on the server. The media type comes from the extension (video / audio / photo), with a document fallback; the source file is left untouched.
++11. **Proxies**: `/proxy list`, `/proxy add socks5://user:pass@1.2.3.4:1080`, `/proxy remove 1`. Downloads rotate through the list round-robin, try up to `MAX_PROXY_ATTEMPTS` proxies, then fall back to a direct connection.
+ 
+ ---
+ 
+diff --git a/config.py b/config.py
+index fdfd2a2..58b8b65 100644
+--- a/config.py
++++ b/config.py
+@@ -29,6 +29,18 @@ COOKIES_FILE = (
+ )
+ 
+ 
++# Proxy list configuration (runtime-managed with /proxy, persisted here)
++proxies_env = os.getenv("PROXIES_FILE", "proxies.txt")
++PROXIES_FILE = (
++    proxies_env
++    if os.path.isabs(proxies_env)
++    else os.path.join(BASE_DIR, proxies_env)
++)
++
++# How many proxies to try (round-robin) before falling back to a direct connection
++MAX_PROXY_ATTEMPTS = int(os.getenv("MAX_PROXY_ATTEMPTS", "3"))
++
++
+ def get_cookie_file():
+     if COOKIES_FILE and os.path.exists(COOKIES_FILE):
+         return COOKIES_FILE
+@@ -36,7 +48,8 @@ def get_cookie_file():
+ 
+ 
+ def is_user_allowed(user_id):
++    # Fail closed: an empty ALLOWED_IDS denies everyone.
+     if not allowed_ids:
+-        return True
++        return False
+     return user_id in allowed_ids
+ 
+diff --git a/downloader.py b/downloader.py
+index b33e774..42eb480 100644
+--- a/downloader.py
++++ b/downloader.py
+@@ -22,9 +22,134 @@ from state import (
+ )
+ from logger import setup_logger
+ from config import get_cookie_file
++from proxies import proxy_candidates, redact_proxy
+ 
+ logger = setup_logger("downloader")
+ 
++TELEGRAM_MAX_UPLOAD = 2 * 1024 * 1024 * 1024
++
++VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v", ".flv", ".ts", ".3gp", ".mpg", ".mpeg", ".wmv"}
++AUDIO_EXTS = {".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".wav", ".wma", ".alac"}
++PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".heic"}
++
++
++def _opts_with_proxy(base_opts, proxy, tag=""):
++    """Copy yt-dlp options and add the proxy for this attempt, if any."""
++    opts = dict(base_opts)
++    if proxy:
++        opts['proxy'] = proxy
++        logger.info(f"{tag} Using proxy: {redact_proxy(proxy)}")
++    else:
++        logger.info(f"{tag} Using direct connection (no proxy)")
++    return opts
++
++
++def _clean_task_folder(task_folder, task_id=""):
++    """Remove leftovers from a failed attempt so the retry starts clean."""
++    try:
++        for name in os.listdir(task_folder):
++            path = os.path.join(task_folder, name)
++            try:
++                if os.path.isdir(path):
++                    shutil.rmtree(path, ignore_errors=True)
++                else:
++                    os.remove(path)
++            except OSError as e:
++                logger.warning(f"[{task_id}] Could not remove leftover '{path}': {e}")
++    except OSError as e:
++        logger.warning(f"[{task_id}] Could not list task folder '{task_folder}': {e}")
++
++
++def _download_with_failover(base_opts, link, task_folder, task_id, before_retry=None):
++    """
++    Run the yt-dlp download, trying proxies round-robin and finally a direct
++    connection. `before_retry` is called before each retry: returning False
++    stops the failover (stream mode uses this once uploading has begun).
++    Returns the proxy that worked, or None for a direct connection.
++    """
++    candidates = proxy_candidates()
++    last_error = None
++
++    for attempt_no, proxy in enumerate(candidates, start=1):
++        if attempt_no > 1:
++            if before_retry is not None and not before_retry():
++                logger.warning(
++                    f"[{task_id}] Not retrying with another proxy: upload already in progress."
++                )
++                break
++            _clean_task_folder(task_folder, task_id)
++
++        try:
++            logger.info(
++                f"[{task_id}] yt-dlp download attempt {attempt_no}/{len(candidates)} "
++                f"(proxy: {redact_proxy(proxy)})"
++            )
++            with yt_dlp.YoutubeDL(_opts_with_proxy(base_opts, proxy, f"[{task_id}]")) as ydl:
++                ydl.download([link])
++            return proxy
++        except Exception as e:
++            last_error = e
++            logger.warning(
++                f"[{task_id}] Download attempt {attempt_no}/{len(candidates)} failed "
++                f"(proxy: {redact_proxy(proxy)}): {e}"
++            )
++
++    if last_error is not None:
++        raise last_error
++    return None
++
++
++def send_local_file(client, chat_id, file_path, caption=None, progress=None, task_id=""):
++    """
++    Send a file already on disk, choosing the Telegram media type from its
++    extension (video / audio / photo) and falling back to document when that
++    media send fails or the extension is unknown. The source file is never
++    modified or deleted.
++    """
++    ext = os.path.splitext(file_path)[1].lower()
++    caption = caption if caption is not None else os.path.basename(file_path)
++
++    if ext in VIDEO_EXTS:
++        kind, sender, media_kw = "video", client.send_video, "video"
++    elif ext in AUDIO_EXTS:
++        kind, sender, media_kw = "audio", client.send_audio, "audio"
++    elif ext in PHOTO_EXTS:
++        kind, sender, media_kw = "photo", client.send_photo, "photo"
++    else:
++        kind, sender, media_kw = "document", client.send_document, "document"
++
++    acquired = upload_semaphore.acquire(blocking=False)
++    if not acquired:
++        logger.info(f"[{task_id}] Upload queued (max concurrent uploads reached)...")
++        while not upload_semaphore.acquire(timeout=0.5):
++            if task_id and active_tasks.get(task_id, {}).get("cancelled"):
++                logger.warning(f"[{task_id}] Upload cancelled while waiting in queue.")
++                raise Exception("Cancelled by user")
++
++    try:
++        logger.info(f"[{task_id}] Sending '{file_path}' as {kind}...")
++        try:
++            res = sender(chat_id=chat_id, caption=caption, progress=progress, **{media_kw: file_path})
++            logger.info(f"[{task_id}] Sent '{file_path}' as {kind}.")
++            return res
++        except Exception as media_err:
++            if kind == "document":
++                raise
++            logger.warning(
++                f"[{task_id}] send_{kind} failed ({media_err}). Falling back to send_document...",
++                exc_info=True
++            )
++            res = client.send_document(
++                chat_id=chat_id,
++                document=file_path,
++                caption=caption,
++                progress=progress
++            )
++            logger.info(f"[{task_id}] Sent '{file_path}' as document fallback.")
++            return res
++    finally:
++        upload_semaphore.release()
++
+ 
+ class PipelinedFile(io.IOBase):
+     """
+@@ -296,15 +421,32 @@ def process_link(client, chat_id, link, msg_to_edit, link_id=None, user_id=None)
+         logger.info(f"[{link_id}] Using cookies from: {cookie_file}")
+     else:
+         logger.warning(f"[{link_id}] No cookies file found. Proceeding without cookies.")
+-    try:
+-        logger.debug(f"[{link_id}] Extracting info with yt-dlp...")
+-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+-            info_dict = ydl.extract_info(link, download=False)
++
++    info_dict = None
++    last_error = None
++    proxy_list = proxy_candidates()
++    for attempt_no, proxy in enumerate(proxy_list, start=1):
++        try:
++            logger.debug(
++                f"[{link_id}] Extracting info with yt-dlp "
++                f"(attempt {attempt_no}/{len(proxy_list)}, proxy: {redact_proxy(proxy)})..."
++            )
++            with yt_dlp.YoutubeDL(_opts_with_proxy(ydl_opts, proxy, f"[{link_id}]")) as ydl:
++                info_dict = ydl.extract_info(link, download=False)
+             formats = info_dict.get('formats') or [info_dict]
+             raw_title = info_dict.get('title') or 'Video'
+             title = clean_filename(raw_title, max_len=200)
+             logger.info(f"[{link_id}] Info extracted: title='{title}', found {len(formats)} raw formats")
+-    except Exception as e:
++            break
++        except Exception as e:
++            last_error = e
++            logger.warning(
++                f"[{link_id}] Info extraction attempt {attempt_no}/{len(proxy_list)} failed "
++                f"(proxy: {redact_proxy(proxy)}): {e}"
++            )
++
++    if info_dict is None:
++        e = last_error
+         logger.error(f"[{link_id}] Error extracting info from {link}: {e}", exc_info=True)
+         err_str = str(e)
+         if len(err_str) > 3000:
+@@ -389,7 +531,8 @@ def run_download_task(client, chat_id, task_id, link, format_id, title, task_fol
+         'file_path': None,
+         'is_exact_total': False,
+         'is_estimate': False,
+-        'is_postprocessing': False
++        'is_postprocessing': False,
++        'retrying': False
+     }
+ 
+     ul_state = {
+@@ -575,6 +718,9 @@ def run_download_task(client, chat_id, task_id, link, format_id, title, task_fol
+                     start_wait = time.time()
+                     while dl_state['total_bytes'] <= 0 or not dl_state['file_path']:
+                         check_task_cancel()
++                        if dl_state.get('retrying'):
++                            # A proxy retry is in flight; keep waiting for it.
++                            start_wait = time.time()
+                         if dl_state.get('finished') or time.time() - start_wait > 30:
+                             break
+                         time.sleep(0.05)
+@@ -653,17 +799,36 @@ def run_download_task(client, chat_id, task_id, link, format_id, title, task_fol
+             uploader_thread = threading.Thread(target=run_stream_uploader, daemon=True, name=f"Uploader-{task_id}")
+             uploader_thread.start()
+ 
++            def _allow_stream_retry():
++                """
++                Proxy failover is only safe before the uploader starts sending.
++                Resetting per-attempt progress keeps the uploader waiting while
++                the next proxy is tried.
++                """
++                if uploader_started.is_set():
++                    return False
++                dl_state['retrying'] = True
++                dl_state['total_bytes'] = 0
++                dl_state['downloaded_bytes'] = 0
++                dl_state['speed'] = 0
++                dl_state['file_path'] = None
++                dl_state['is_exact_total'] = False
++                dl_state['is_estimate'] = False
++                return True
++
+             # Execute yt-dlp download in main task thread
+             try:
+                 logger.info(f"[{task_id}] Starting yt-dlp download...")
+-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+-                    ydl.download([link])
++                _download_with_failover(
++                    ydl_opts, link, task_folder, task_id, before_retry=_allow_stream_retry
++                )
+                 logger.info(f"[{task_id}] yt-dlp download call completed.")
+             except Exception as dl_err:
+                 logger.error(f"[{task_id}] yt-dlp download raised exception: {dl_err}", exc_info=True)
+                 dl_state['error'] = str(dl_err)
+                 raise dl_err
+             finally:
++                dl_state['retrying'] = False
+                 dl_state['finished'] = True
+ 
+             # Wait for parallel uploader to complete
+@@ -678,8 +843,7 @@ def run_download_task(client, chat_id, task_id, link, format_id, title, task_fol
+         # -----------------------------------------------------------------
+         else:
+             logger.info(f"[{task_id}] Starting sequential yt-dlp download...")
+-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+-                ydl.download([link])
++            _download_with_failover(ydl_opts, link, task_folder, task_id)
+ 
+             check_task_cancel()
+ 
+diff --git a/handlers.py b/handlers.py
+index dc18473..5ac79ea 100644
+--- a/handlers.py
++++ b/handlers.py
+@@ -3,12 +3,14 @@ import re
+ import time
+ import uuid
+ from pyrogram import Client, filters
++from pyrogram.errors import FloodWait, MessageNotModified
+ from pyrogram.types import (
+     InlineKeyboardMarkup,
+     InlineKeyboardButton,
+ )
+-from config import is_user_allowed
+-from utils import clean_filename
++from config import is_user_allowed, MAX_PROXY_ATTEMPTS
++from utils import clean_filename, format_size, make_progress_bar
++from proxies import add_proxy, remove_proxy, list_proxies, redact_proxy
+ from state import (
+     links_store,
+     active_tasks,
+@@ -23,6 +25,8 @@ from downloader import (
+     update_format_selector,
+     start_download_from_retry,
+     run_download_task,
++    send_local_file,
++    TELEGRAM_MAX_UPLOAD,
+ )
+ from logger import setup_logger
+ 
+@@ -37,7 +41,9 @@ def handle_start(client, message):
+         return message.reply_text("You are not allowed to use this bot.", quote=True)
+     message.reply_text(
+         "👋 Send me any video link or direct download URL to get started!\n\n"
+-        "💡 **Tip:** Use `/mode` to switch between **⚡ Stream Mode** (parallel download & upload) and **📥 Normal Mode**.",
++        "💡 **Tip:** Use `/mode` to switch between **⚡ Stream Mode** (parallel download & upload) and **📥 Normal Mode**.\n\n"
++        "📁 `/getfile <absolute path>` — upload a file that is already on the server.\n"
++        "🌐 `/proxy` — manage the yt-dlp proxy list (`add`, `remove`, `list`).",
+         quote=True
+     )
+ 
+@@ -150,6 +156,10 @@ def handle_link(client, message):
+     chat_id = message.chat.id
+     user_id = message.from_user.id if message.from_user else chat_id
+ 
++    # Never treat a command (e.g. /proxy add http://host:port) as a media link
++    if (message.text or "").lstrip().startswith("/"):
++        return
++
+     if not is_user_allowed(user_id):
+         logger.warning(f"Unauthorized link receipt from user {user_id}")
+         return
+@@ -468,13 +478,203 @@ def handle_text(client, message):
+             return
+ 
+ 
++def handle_proxy(client, message):
++    """Manage the runtime yt-dlp proxy list: /proxy [list|add|remove] [value]."""
++    user_id = message.from_user.id if message.from_user else message.chat.id
++    if not is_user_allowed(user_id):
++        logger.warning(f"Unauthorized /proxy attempt by user {user_id}")
++        return
++
++    parts = (message.text or "").split(maxsplit=2)
++    sub = parts[1].strip().lower() if len(parts) > 1 else ""
++    arg = parts[2].strip() if len(parts) > 2 else ""
++
++    usage = (
++        "ℹ️ **Proxy commands**\n"
++        "`/proxy list` — show the list\n"
++        "`/proxy add <proxy>` — add one\n"
++        "`/proxy remove <index|proxy>` — remove one\n\n"
++        "Examples:\n"
++        "`/proxy add socks5://user:pass@1.2.3.4:1080`\n"
++        "`/proxy add http://1.2.3.4:8080`"
++    )
++
++    if sub in ("", "list"):
++        proxies = list_proxies()
++        if not proxies:
++            return message.reply_text(
++                "ℹ️ **Proxy list is empty** — downloads go direct.\n\n"
++                "Add one with `/proxy add socks5://user:pass@host:port`.",
++                quote=True
++            )
++        lines = [f"`{idx}.` `{redact_proxy(p)}`" for idx, p in enumerate(proxies, start=1)]
++        return message.reply_text(
++            f"🌐 **yt-dlp proxy list** ({len(proxies)}):\n" + "\n".join(lines) +
++            f"\n\n_Round-robin, up to {MAX_PROXY_ATTEMPTS} attempt(s), then direct._\n"
++            "Remove one with `/proxy remove <index>`.",
++            quote=True
++        )
++
++    if sub == "add":
++        if not arg:
++            return message.reply_text(
++                "⚠️ Usage: `/proxy add <proxy>`\nExample: `/proxy add socks5://user:pass@1.2.3.4:1080`",
++                quote=True
++            )
++        try:
++            count = add_proxy(arg)
++        except ValueError as e:
++            return message.reply_text(f"❌ {e}", quote=True)
++        except OSError as e:
++            return message.reply_text(f"❌ Added in memory but could not save the proxy file: {e}", quote=True)
++        logger.info(f"User {user_id} added proxy {redact_proxy(arg)}")
++        noun = "entry" if count == 1 else "entries"
++        return message.reply_text(f"✅ Proxy added. List now has {count} {noun}.", quote=True)
++
++    if sub == "remove":
++        if not arg:
++            return message.reply_text("⚠️ Usage: `/proxy remove <index|proxy>`", quote=True)
++        try:
++            removed = remove_proxy(arg)
++        except ValueError as e:
++            return message.reply_text(f"❌ {e}", quote=True)
++        except OSError as e:
++            return message.reply_text(f"❌ Removed in memory but could not save the proxy file: {e}", quote=True)
++        logger.info(f"User {user_id} removed proxy {redact_proxy(removed)}")
++        return message.reply_text(
++            f"✅ Removed `{redact_proxy(removed)}`. {len(list_proxies())} left.",
++            quote=True
++        )
++
++    return message.reply_text(usage, quote=True)
++
++
++def _send_local_file_task(client, chat_id, path, file_size, status_msg, user_id):
++    """Upload a local file with a live progress bar. Never deletes the source."""
++    task_id = f"getfile-{uuid.uuid4().hex[:6]}"
++    name = os.path.basename(path)
++    progress_state = {"last_update": 0.0}
++    logger.info(f"[{task_id}] User {user_id} uploading local file '{path}' ({format_size(file_size)})")
++
++    def progress(current, total):
++        percent = (current / total * 100) if total else 0.0
++        now = time.time()
++        if progress_state["last_update"] != 0 and now - progress_state["last_update"] < 3.5 and current != total:
++            return
++        progress_state["last_update"] = now
++        try:
++            status_msg.edit_text(
++                f"📤 **Uploading:** `{name}`\n"
++                f"`[{make_progress_bar(percent)}]` **{percent:.1f}%**\n"
++                f"`{format_size(current)} / {format_size(total)}`"
++            )
++        except MessageNotModified:
++            pass
++        except FloodWait as e:
++            logger.warning(f"[{task_id}] FloodWait {e.value}s while editing progress")
++            time.sleep(e.value)
++        except Exception as e:
++            logger.debug(f"[{task_id}] Progress edit skipped: {e}")
++
++    try:
++        send_local_file(
++            client,
++            chat_id,
++            path,
++            caption=name,
++            progress=progress,
++            task_id=task_id
++        )
++    except Exception as e:
++        logger.error(f"[{task_id}] Failed to send '{path}': {e}", exc_info=True)
++        try:
++            status_msg.edit_text(f"❌ Failed to send `{name}`:\n`{e}`")
++        except Exception:
++            pass
++        return
++
++    try:
++        status_msg.delete()
++    except Exception as e:
++        logger.debug(f"[{task_id}] Could not delete status message: {e}")
++    logger.info(f"[{task_id}] Delivered '{path}' to chat {chat_id}")
++
++
++def handle_getfile(client, message):
++    """Upload a file already present on disk: /getfile /home/user/file.mp4"""
++    user_id = message.from_user.id if message.from_user else message.chat.id
++    if not is_user_allowed(user_id):
++        logger.warning(f"Unauthorized /getfile attempt by user {user_id}")
++        return
++
++    parts = (message.text or "").split(maxsplit=1)
++    if len(parts) < 2 or not parts[1].strip():
++        return message.reply_text(
++            "⚠️ Usage: `/getfile <absolute path>`\nExample: `/getfile /home/user/file.mp4`",
++            quote=True
++        )
++
++    raw_path = parts[1].strip()
++    if len(raw_path) > 1 and raw_path[0] == raw_path[-1] and raw_path[0] in "\"'`":
++        raw_path = raw_path[1:-1]
++    path = os.path.expanduser(raw_path)
++
++    if not os.path.isabs(path):
++        return message.reply_text(
++            "⚠️ Please give an absolute path, e.g. `/getfile /home/user/file.mp4`.",
++            quote=True
++        )
++
++    logger.info(f"User {user_id} requested local file: '{path}'")
++
++    if not os.path.exists(path):
++        return message.reply_text(f"❌ Path not found:\n`{path}`", quote=True)
++    if os.path.isdir(path):
++        return message.reply_text(f"❌ That is a directory, not a file:\n`{path}`", quote=True)
++    if not os.path.isfile(path):
++        return message.reply_text(f"❌ Not a regular file:\n`{path}`", quote=True)
++    if not os.access(path, os.R_OK):
++        return message.reply_text(f"❌ Permission denied reading:\n`{path}`", quote=True)
++
++    try:
++        file_size = os.path.getsize(path)
++    except OSError as e:
++        return message.reply_text(f"❌ Could not read file size: {e}", quote=True)
++
++    if file_size == 0:
++        return message.reply_text(f"❌ File is empty:\n`{path}`", quote=True)
++    if file_size > TELEGRAM_MAX_UPLOAD:
++        return message.reply_text(
++            f"❌ File is too large to send as a bot ({format_size(file_size)} > 2 GB).",
++            quote=True
++        )
++
++    status_msg = message.reply_text(
++        f"📤 **Uploading:** `{os.path.basename(path)}`\n`[□□□□□□□□□□]` **0.0%**",
++        quote=True
++    )
++    submit_task(
++        _send_local_file_task,
++        client,
++        message.chat.id,
++        path,
++        file_size,
++        status_msg,
++        user_id
++    )
++
++
+ def register_handlers(app: Client):
+     logger.info("Registering bot message and callback query handlers...")
+     app.on_message(filters.command("start"))(handle_start)
+     app.on_message(filters.command("caption"))(handle_caption)
+     app.on_message(filters.command("rename"))(handle_rename)
+     app.on_message(filters.command("mode"))(handle_mode)
++    app.on_message(filters.command("getfile"))(handle_getfile)
++    app.on_message(filters.command("proxy"))(handle_proxy)
+     app.on_message(filters.regex(r'https?://[^\s]+'))(handle_link)
+-    app.on_message(filters.text & ~filters.command(["start", "caption", "rename", "mode"]))(handle_text)
++    app.on_message(
++        filters.text & ~filters.command(["start", "caption", "rename", "mode", "getfile", "proxy"])
++    )(handle_text)
+     app.on_callback_query()(handle_callback)
+     logger.info("All handlers registered successfully.")
+diff --git a/proxies.py b/proxies.py
+new file mode 100644
+index 0000000..9f22790
+--- /dev/null
++++ b/proxies.py
+@@ -0,0 +1,177 @@
++"""
++Runtime-managed yt-dlp proxy list.
++
++Proxies are added and removed from Telegram with /proxy and persisted to
++PROXIES_FILE (proxies.txt in the project root by default), so they survive
++restarts. Downloads pick proxies round-robin, fail over to the next one on
++error, and finally fall back to a direct connection.
++"""
++
++import os
++import re
++import threading
++from urllib.parse import urlsplit
++
++from config import MAX_PROXY_ATTEMPTS, PROXIES_FILE
++from logger import setup_logger
++
++logger = setup_logger("proxies")
++
++SUPPORTED_SCHEMES = ("http", "https", "socks4", "socks4a", "socks5", "socks5h")
++
++_lock = threading.Lock()
++_proxies = []
++_rr_index = 0
++
++
++def normalize_proxy(raw):
++    """
++    Validate a proxy string and return it in a canonical form.
++    Accepts full URLs (scheme://user:pass@host:port) and bare host:port
++    (treated as http). Raises ValueError with a readable reason.
++    """
++    text = (raw or "").strip()
++    if not text:
++        raise ValueError("Empty proxy.")
++
++    if "://" not in text:
++        text = "http://" + text
++
++    parts = urlsplit(text)
++    scheme = parts.scheme.lower()
++    if scheme not in SUPPORTED_SCHEMES:
++        raise ValueError(
++            f"Unsupported scheme '{parts.scheme}'. "
++            f"Use one of: {', '.join(SUPPORTED_SCHEMES)}."
++        )
++    if not parts.hostname:
++        raise ValueError("Missing host.")
++    try:
++        port = parts.port
++    except ValueError:
++        raise ValueError("Invalid port.")
++    if port is None:
++        raise ValueError("Missing port.")
++
++    host = parts.hostname
++    if parts.username is not None:
++        credentials = parts.username
++        if parts.password is not None:
++            credentials += ":" + parts.password
++        host = f"{credentials}@{host}"
++
++    return f"{scheme}://{host}:{port}"
++
++
++def redact_proxy(proxy):
++    """Hide credentials so proxy URLs are safe to log and show in Telegram."""
++    if not proxy:
++        return "direct"
++    return re.sub(r"//[^@/]*@", "//***@", proxy)
++
++
++def _load():
++    global _proxies
++    loaded = []
++    if os.path.exists(PROXIES_FILE):
++        try:
++            with open(PROXIES_FILE, "r", encoding="utf-8") as fh:
++                for line in fh:
++                    line = line.strip()
++                    if not line or line.startswith("#"):
++                        continue
++                    try:
++                        loaded.append(normalize_proxy(line))
++                    except ValueError as e:
++                        logger.warning(
++                            f"Skipping invalid proxy in {PROXIES_FILE}: '{line}' ({e})"
++                        )
++        except OSError as e:
++            logger.error(f"Could not read proxy file {PROXIES_FILE}: {e}")
++    else:
++        logger.info(f"No proxy file at {PROXIES_FILE}; all downloads go direct.")
++
++    _proxies = loaded
++    logger.info(f"Loaded {len(_proxies)} proxy/proxies from {PROXIES_FILE}")
++
++
++def _save():
++    """Write the list to disk. Raises OSError so callers can report failure."""
++    try:
++        with open(PROXIES_FILE, "w", encoding="utf-8") as fh:
++            fh.write("# yt-dlp proxy list - managed with /proxy in Telegram\n")
++            for proxy in _proxies:
++                fh.write(proxy + "\n")
++    except OSError as e:
++        logger.error(f"Could not write proxy file {PROXIES_FILE}: {e}")
++        raise
++
++
++def list_proxies():
++    with _lock:
++        return list(_proxies)
++
++
++def add_proxy(raw):
++    """Add a proxy. Returns the new list length. Raises ValueError."""
++    proxy = normalize_proxy(raw)
++    with _lock:
++        if proxy in _proxies:
++            raise ValueError("That proxy is already in the list.")
++        _proxies.append(proxy)
++        _save()
++        return len(_proxies)
++
++
++def remove_proxy(arg):
++    """Remove by 1-based index or by URL. Returns the removed proxy."""
++    target_arg = (arg or "").strip()
++    with _lock:
++        if not _proxies:
++            raise ValueError("The proxy list is already empty.")
++
++        if target_arg.isdigit():
++            index = int(target_arg) - 1
++            if not (0 <= index < len(_proxies)):
++                raise ValueError(f"No proxy at index {target_arg}.")
++            removed = _proxies.pop(index)
++        else:
++            try:
++                target = normalize_proxy(target_arg)
++            except ValueError:
++                target = target_arg
++            if target not in _proxies:
++                raise ValueError("That proxy is not in the list.")
++            _proxies.remove(target)
++            removed = target
++
++        _save()
++        return removed
++
++
++def proxy_candidates(max_attempts=None):
++    """
++    Proxy sequence for one operation: up to N proxies starting at the current
++    round-robin cursor, followed by None meaning "direct connection".
++
++    Returns [None] when no proxies are configured.
++    """
++    global _rr_index
++    with _lock:
++        if not _proxies:
++            return [None]
++
++        attempts = max_attempts if max_attempts and max_attempts > 0 else MAX_PROXY_ATTEMPTS
++        attempts = min(attempts, len(_proxies))
++
++        sequence = [
++            _proxies[(_rr_index + offset) % len(_proxies)]
++            for offset in range(attempts)
++        ]
++        _rr_index = (_rr_index + attempts) % len(_proxies)
++
++    sequence.append(None)
++    return sequence
++
++
++_load()
+-- 
+2.39.5
+

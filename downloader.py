@@ -22,8 +22,133 @@ from state import (
 )
 from logger import setup_logger
 from config import get_cookie_file
+from proxies import proxy_candidates, redact_proxy
 
 logger = setup_logger("downloader")
+
+TELEGRAM_MAX_UPLOAD = 2 * 1024 * 1024 * 1024
+
+VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v", ".flv", ".ts", ".3gp", ".mpg", ".mpeg", ".wmv"}
+AUDIO_EXTS = {".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".wav", ".wma", ".alac"}
+PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".heic"}
+
+
+def _opts_with_proxy(base_opts, proxy, tag=""):
+    """Copy yt-dlp options and add the proxy for this attempt, if any."""
+    opts = dict(base_opts)
+    if proxy:
+        opts['proxy'] = proxy
+        logger.info(f"{tag} Using proxy: {redact_proxy(proxy)}")
+    else:
+        logger.info(f"{tag} Using direct connection (no proxy)")
+    return opts
+
+
+def _clean_task_folder(task_folder, task_id=""):
+    """Remove leftovers from a failed attempt so the retry starts clean."""
+    try:
+        for name in os.listdir(task_folder):
+            path = os.path.join(task_folder, name)
+            try:
+                if os.path.isdir(path):
+                    shutil.rmtree(path, ignore_errors=True)
+                else:
+                    os.remove(path)
+            except OSError as e:
+                logger.warning(f"[{task_id}] Could not remove leftover '{path}': {e}")
+    except OSError as e:
+        logger.warning(f"[{task_id}] Could not list task folder '{task_folder}': {e}")
+
+
+def _download_with_failover(base_opts, link, task_folder, task_id, before_retry=None):
+    """
+    Run the yt-dlp download, trying proxies round-robin and finally a direct
+    connection. `before_retry` is called before each retry: returning False
+    stops the failover (stream mode uses this once uploading has begun).
+    Returns the proxy that worked, or None for a direct connection.
+    """
+    candidates = proxy_candidates()
+    last_error = None
+
+    for attempt_no, proxy in enumerate(candidates, start=1):
+        if attempt_no > 1:
+            if before_retry is not None and not before_retry():
+                logger.warning(
+                    f"[{task_id}] Not retrying with another proxy: upload already in progress."
+                )
+                break
+            _clean_task_folder(task_folder, task_id)
+
+        try:
+            logger.info(
+                f"[{task_id}] yt-dlp download attempt {attempt_no}/{len(candidates)} "
+                f"(proxy: {redact_proxy(proxy)})"
+            )
+            with yt_dlp.YoutubeDL(_opts_with_proxy(base_opts, proxy, f"[{task_id}]")) as ydl:
+                ydl.download([link])
+            return proxy
+        except Exception as e:
+            last_error = e
+            logger.warning(
+                f"[{task_id}] Download attempt {attempt_no}/{len(candidates)} failed "
+                f"(proxy: {redact_proxy(proxy)}): {e}"
+            )
+
+    if last_error is not None:
+        raise last_error
+    return None
+
+
+def send_local_file(client, chat_id, file_path, caption=None, progress=None, task_id=""):
+    """
+    Send a file already on disk, choosing the Telegram media type from its
+    extension (video / audio / photo) and falling back to document when that
+    media send fails or the extension is unknown. The source file is never
+    modified or deleted.
+    """
+    ext = os.path.splitext(file_path)[1].lower()
+    caption = caption if caption is not None else os.path.basename(file_path)
+
+    if ext in VIDEO_EXTS:
+        kind, sender, media_kw = "video", client.send_video, "video"
+    elif ext in AUDIO_EXTS:
+        kind, sender, media_kw = "audio", client.send_audio, "audio"
+    elif ext in PHOTO_EXTS:
+        kind, sender, media_kw = "photo", client.send_photo, "photo"
+    else:
+        kind, sender, media_kw = "document", client.send_document, "document"
+
+    acquired = upload_semaphore.acquire(blocking=False)
+    if not acquired:
+        logger.info(f"[{task_id}] Upload queued (max concurrent uploads reached)...")
+        while not upload_semaphore.acquire(timeout=0.5):
+            if task_id and active_tasks.get(task_id, {}).get("cancelled"):
+                logger.warning(f"[{task_id}] Upload cancelled while waiting in queue.")
+                raise Exception("Cancelled by user")
+
+    try:
+        logger.info(f"[{task_id}] Sending '{file_path}' as {kind}...")
+        try:
+            res = sender(chat_id=chat_id, caption=caption, progress=progress, **{media_kw: file_path})
+            logger.info(f"[{task_id}] Sent '{file_path}' as {kind}.")
+            return res
+        except Exception as media_err:
+            if kind == "document":
+                raise
+            logger.warning(
+                f"[{task_id}] send_{kind} failed ({media_err}). Falling back to send_document...",
+                exc_info=True
+            )
+            res = client.send_document(
+                chat_id=chat_id,
+                document=file_path,
+                caption=caption,
+                progress=progress
+            )
+            logger.info(f"[{task_id}] Sent '{file_path}' as document fallback.")
+            return res
+    finally:
+        upload_semaphore.release()
 
 
 class PipelinedFile(io.IOBase):
@@ -296,15 +421,32 @@ def process_link(client, chat_id, link, msg_to_edit, link_id=None, user_id=None)
         logger.info(f"[{link_id}] Using cookies from: {cookie_file}")
     else:
         logger.warning(f"[{link_id}] No cookies file found. Proceeding without cookies.")
-    try:
-        logger.debug(f"[{link_id}] Extracting info with yt-dlp...")
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info_dict = ydl.extract_info(link, download=False)
+
+    info_dict = None
+    last_error = None
+    proxy_list = proxy_candidates()
+    for attempt_no, proxy in enumerate(proxy_list, start=1):
+        try:
+            logger.debug(
+                f"[{link_id}] Extracting info with yt-dlp "
+                f"(attempt {attempt_no}/{len(proxy_list)}, proxy: {redact_proxy(proxy)})..."
+            )
+            with yt_dlp.YoutubeDL(_opts_with_proxy(ydl_opts, proxy, f"[{link_id}]")) as ydl:
+                info_dict = ydl.extract_info(link, download=False)
             formats = info_dict.get('formats') or [info_dict]
             raw_title = info_dict.get('title') or 'Video'
             title = clean_filename(raw_title, max_len=200)
             logger.info(f"[{link_id}] Info extracted: title='{title}', found {len(formats)} raw formats")
-    except Exception as e:
+            break
+        except Exception as e:
+            last_error = e
+            logger.warning(
+                f"[{link_id}] Info extraction attempt {attempt_no}/{len(proxy_list)} failed "
+                f"(proxy: {redact_proxy(proxy)}): {e}"
+            )
+
+    if info_dict is None:
+        e = last_error
         logger.error(f"[{link_id}] Error extracting info from {link}: {e}", exc_info=True)
         err_str = str(e)
         if len(err_str) > 3000:
@@ -389,7 +531,8 @@ def run_download_task(client, chat_id, task_id, link, format_id, title, task_fol
         'file_path': None,
         'is_exact_total': False,
         'is_estimate': False,
-        'is_postprocessing': False
+        'is_postprocessing': False,
+        'retrying': False
     }
 
     ul_state = {
@@ -575,6 +718,9 @@ def run_download_task(client, chat_id, task_id, link, format_id, title, task_fol
                     start_wait = time.time()
                     while dl_state['total_bytes'] <= 0 or not dl_state['file_path']:
                         check_task_cancel()
+                        if dl_state.get('retrying'):
+                            # A proxy retry is in flight; keep waiting for it.
+                            start_wait = time.time()
                         if dl_state.get('finished') or time.time() - start_wait > 30:
                             break
                         time.sleep(0.05)
@@ -653,17 +799,36 @@ def run_download_task(client, chat_id, task_id, link, format_id, title, task_fol
             uploader_thread = threading.Thread(target=run_stream_uploader, daemon=True, name=f"Uploader-{task_id}")
             uploader_thread.start()
 
+            def _allow_stream_retry():
+                """
+                Proxy failover is only safe before the uploader starts sending.
+                Resetting per-attempt progress keeps the uploader waiting while
+                the next proxy is tried.
+                """
+                if uploader_started.is_set():
+                    return False
+                dl_state['retrying'] = True
+                dl_state['total_bytes'] = 0
+                dl_state['downloaded_bytes'] = 0
+                dl_state['speed'] = 0
+                dl_state['file_path'] = None
+                dl_state['is_exact_total'] = False
+                dl_state['is_estimate'] = False
+                return True
+
             # Execute yt-dlp download in main task thread
             try:
                 logger.info(f"[{task_id}] Starting yt-dlp download...")
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    ydl.download([link])
+                _download_with_failover(
+                    ydl_opts, link, task_folder, task_id, before_retry=_allow_stream_retry
+                )
                 logger.info(f"[{task_id}] yt-dlp download call completed.")
             except Exception as dl_err:
                 logger.error(f"[{task_id}] yt-dlp download raised exception: {dl_err}", exc_info=True)
                 dl_state['error'] = str(dl_err)
                 raise dl_err
             finally:
+                dl_state['retrying'] = False
                 dl_state['finished'] = True
 
             # Wait for parallel uploader to complete
@@ -678,8 +843,7 @@ def run_download_task(client, chat_id, task_id, link, format_id, title, task_fol
         # -----------------------------------------------------------------
         else:
             logger.info(f"[{task_id}] Starting sequential yt-dlp download...")
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                ydl.download([link])
+            _download_with_failover(ydl_opts, link, task_folder, task_id)
 
             check_task_cancel()
 

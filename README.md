@@ -28,9 +28,17 @@ A fast, feature-rich Telegram video downloader bot powered by [Pyrogram](https:/
   - **🔄 Retry** & **✏️ Rename & Retry** callback buttons on any download errors.
 - 🛑 **Interactive Cancel Button**:
   - Cancel ongoing downloads on demand with a single tap.
+- 🌐 **Runtime Proxy List for yt-dlp**:
+  - Manage proxies from Telegram with `/proxy add|remove|list`; the list is saved to `proxies.txt` and survives restarts.
+  - Supports `http`, `https`, `socks4`, `socks4a`, `socks5` and `socks5h`, with optional `user:pass@` credentials.
+  - Downloads pick proxies round-robin, retry the next one on failure (up to `MAX_PROXY_ATTEMPTS`), then fall back to a direct connection.
+- 📁 **Upload Files Already on the Server**:
+  - `/getfile /home/user/file.mp4` sends a local file straight to the chat.
+  - The media type is detected from the extension (video / audio / photo) with a document fallback, and a live progress bar is shown.
+  - The source file is never modified, moved or deleted.
 - 🔒 **User Whitelist / Access Control**:
-  - Optional `ALLOWED_IDS` setting to restrict bot access to specified Telegram User IDs.
-  - Open to all users if left blank.
+  - `ALLOWED_IDS` restricts bot access to the listed Telegram User IDs.
+  - Fail closed: if `ALLOWED_IDS` is empty, nobody can use the bot.
 - 🟢 **Startup Readiness Notification**:
   - Sends a `🟢 Bot started successfully` ping to authorized users when the bot goes online.
 - 🧹 **Automatic Cleanup & Size Safety**:
@@ -111,10 +119,12 @@ uv run main.py
 | `API_HASH` | **Yes** | Telegram App API Hash from [my.telegram.org](https://my.telegram.org). |
 | `BOT_TOKEN` | **Yes** | Telegram Bot Token from [@BotFather](https://t.me/BotFather). |
 | `APP_TITLE` | No | Pyrogram session file name (default: `yt_dlp_bot`). |
-| `ALLOWED_IDS`| No | Comma-separated list of Telegram user IDs permitted to use the bot. |
+| `ALLOWED_IDS`| **Yes** | Comma-separated list of Telegram user IDs permitted to use the bot. **If empty, nobody can use the bot.** |
 | `MAX_CONCURRENT_DOWNLOADS` | No | Number of downloads permitted to run in parallel (default: `5`). |
 | `DEFAULT_MODE` | No | Default download/upload mode: `stream` (parallel) or `normal` (sequential) (default: `normal`). |
 | `COOKIES_FILE` | No | Path to cookies file (default: `cookies.txt` in project root if present). |
+| `PROXIES_FILE` | No | Path to the yt-dlp proxy list (default: `proxies.txt` in project root). Managed at runtime with `/proxy`. |
+| `MAX_PROXY_ATTEMPTS` | No | How many proxies to try round-robin before falling back to a direct connection (default: `3`). |
 
 ---
 
@@ -129,6 +139,8 @@ uv run main.py
 7. The bot uploads the video directly into the chat with the original video title as caption, then cleans up temporary files.
 8. **Edit Caption**: Reply to any sent video with `/caption <new caption>` to instantly update its caption.
 9. **Rename**: Tap **✏️ Rename** on any format selection message or send `/rename <new filename>` to customize the filename before downloading.
+10. **Local files**: `/getfile /home/user/file.mp4` uploads a file that is already on the server. The media type comes from the extension (video / audio / photo), with a document fallback; the source file is left untouched.
+11. **Proxies**: `/proxy list`, `/proxy add socks5://user:pass@1.2.3.4:1080`, `/proxy remove 1`. Downloads rotate through the list round-robin, try up to `MAX_PROXY_ATTEMPTS` proxies, then fall back to a direct connection.
 
 ---
 

@@ -3,12 +3,14 @@ import re
 import time
 import uuid
 from pyrogram import Client, filters
+from pyrogram.errors import FloodWait, MessageNotModified
 from pyrogram.types import (
     InlineKeyboardMarkup,
     InlineKeyboardButton,
 )
-from config import is_user_allowed
-from utils import clean_filename
+from config import is_user_allowed, MAX_PROXY_ATTEMPTS
+from utils import clean_filename, format_size, make_progress_bar
+from proxies import add_proxy, remove_proxy, list_proxies, redact_proxy
 from state import (
     links_store,
     active_tasks,
@@ -23,6 +25,8 @@ from downloader import (
     update_format_selector,
     start_download_from_retry,
     run_download_task,
+    send_local_file,
+    TELEGRAM_MAX_UPLOAD,
 )
 from logger import setup_logger
 
@@ -37,7 +41,9 @@ def handle_start(client, message):
         return message.reply_text("You are not allowed to use this bot.", quote=True)
     message.reply_text(
         "👋 Send me any video link or direct download URL to get started!\n\n"
-        "💡 **Tip:** Use `/mode` to switch between **⚡ Stream Mode** (parallel download & upload) and **📥 Normal Mode**.",
+        "💡 **Tip:** Use `/mode` to switch between **⚡ Stream Mode** (parallel download & upload) and **📥 Normal Mode**.\n\n"
+        "📁 `/getfile <absolute path>` — upload a file that is already on the server.\n"
+        "🌐 `/proxy` — manage the yt-dlp proxy list (`add`, `remove`, `list`).",
         quote=True
     )
 
@@ -149,6 +155,10 @@ def handle_mode(client, message):
 def handle_link(client, message):
     chat_id = message.chat.id
     user_id = message.from_user.id if message.from_user else chat_id
+
+    # Never treat a command (e.g. /proxy add http://host:port) as a media link
+    if (message.text or "").lstrip().startswith("/"):
+        return
 
     if not is_user_allowed(user_id):
         logger.warning(f"Unauthorized link receipt from user {user_id}")
@@ -468,13 +478,203 @@ def handle_text(client, message):
             return
 
 
+def handle_proxy(client, message):
+    """Manage the runtime yt-dlp proxy list: /proxy [list|add|remove] [value]."""
+    user_id = message.from_user.id if message.from_user else message.chat.id
+    if not is_user_allowed(user_id):
+        logger.warning(f"Unauthorized /proxy attempt by user {user_id}")
+        return
+
+    parts = (message.text or "").split(maxsplit=2)
+    sub = parts[1].strip().lower() if len(parts) > 1 else ""
+    arg = parts[2].strip() if len(parts) > 2 else ""
+
+    usage = (
+        "ℹ️ **Proxy commands**\n"
+        "`/proxy list` — show the list\n"
+        "`/proxy add <proxy>` — add one\n"
+        "`/proxy remove <index|proxy>` — remove one\n\n"
+        "Examples:\n"
+        "`/proxy add socks5://user:pass@1.2.3.4:1080`\n"
+        "`/proxy add http://1.2.3.4:8080`"
+    )
+
+    if sub in ("", "list"):
+        proxies = list_proxies()
+        if not proxies:
+            return message.reply_text(
+                "ℹ️ **Proxy list is empty** — downloads go direct.\n\n"
+                "Add one with `/proxy add socks5://user:pass@host:port`.",
+                quote=True
+            )
+        lines = [f"`{idx}.` `{redact_proxy(p)}`" for idx, p in enumerate(proxies, start=1)]
+        return message.reply_text(
+            f"🌐 **yt-dlp proxy list** ({len(proxies)}):\n" + "\n".join(lines) +
+            f"\n\n_Round-robin, up to {MAX_PROXY_ATTEMPTS} attempt(s), then direct._\n"
+            "Remove one with `/proxy remove <index>`.",
+            quote=True
+        )
+
+    if sub == "add":
+        if not arg:
+            return message.reply_text(
+                "⚠️ Usage: `/proxy add <proxy>`\nExample: `/proxy add socks5://user:pass@1.2.3.4:1080`",
+                quote=True
+            )
+        try:
+            count = add_proxy(arg)
+        except ValueError as e:
+            return message.reply_text(f"❌ {e}", quote=True)
+        except OSError as e:
+            return message.reply_text(f"❌ Added in memory but could not save the proxy file: {e}", quote=True)
+        logger.info(f"User {user_id} added proxy {redact_proxy(arg)}")
+        noun = "entry" if count == 1 else "entries"
+        return message.reply_text(f"✅ Proxy added. List now has {count} {noun}.", quote=True)
+
+    if sub == "remove":
+        if not arg:
+            return message.reply_text("⚠️ Usage: `/proxy remove <index|proxy>`", quote=True)
+        try:
+            removed = remove_proxy(arg)
+        except ValueError as e:
+            return message.reply_text(f"❌ {e}", quote=True)
+        except OSError as e:
+            return message.reply_text(f"❌ Removed in memory but could not save the proxy file: {e}", quote=True)
+        logger.info(f"User {user_id} removed proxy {redact_proxy(removed)}")
+        return message.reply_text(
+            f"✅ Removed `{redact_proxy(removed)}`. {len(list_proxies())} left.",
+            quote=True
+        )
+
+    return message.reply_text(usage, quote=True)
+
+
+def _send_local_file_task(client, chat_id, path, file_size, status_msg, user_id):
+    """Upload a local file with a live progress bar. Never deletes the source."""
+    task_id = f"getfile-{uuid.uuid4().hex[:6]}"
+    name = os.path.basename(path)
+    progress_state = {"last_update": 0.0}
+    logger.info(f"[{task_id}] User {user_id} uploading local file '{path}' ({format_size(file_size)})")
+
+    def progress(current, total):
+        percent = (current / total * 100) if total else 0.0
+        now = time.time()
+        if progress_state["last_update"] != 0 and now - progress_state["last_update"] < 3.5 and current != total:
+            return
+        progress_state["last_update"] = now
+        try:
+            status_msg.edit_text(
+                f"📤 **Uploading:** `{name}`\n"
+                f"`[{make_progress_bar(percent)}]` **{percent:.1f}%**\n"
+                f"`{format_size(current)} / {format_size(total)}`"
+            )
+        except MessageNotModified:
+            pass
+        except FloodWait as e:
+            logger.warning(f"[{task_id}] FloodWait {e.value}s while editing progress")
+            time.sleep(e.value)
+        except Exception as e:
+            logger.debug(f"[{task_id}] Progress edit skipped: {e}")
+
+    try:
+        send_local_file(
+            client,
+            chat_id,
+            path,
+            caption=name,
+            progress=progress,
+            task_id=task_id
+        )
+    except Exception as e:
+        logger.error(f"[{task_id}] Failed to send '{path}': {e}", exc_info=True)
+        try:
+            status_msg.edit_text(f"❌ Failed to send `{name}`:\n`{e}`")
+        except Exception:
+            pass
+        return
+
+    try:
+        status_msg.delete()
+    except Exception as e:
+        logger.debug(f"[{task_id}] Could not delete status message: {e}")
+    logger.info(f"[{task_id}] Delivered '{path}' to chat {chat_id}")
+
+
+def handle_getfile(client, message):
+    """Upload a file already present on disk: /getfile /home/user/file.mp4"""
+    user_id = message.from_user.id if message.from_user else message.chat.id
+    if not is_user_allowed(user_id):
+        logger.warning(f"Unauthorized /getfile attempt by user {user_id}")
+        return
+
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        return message.reply_text(
+            "⚠️ Usage: `/getfile <absolute path>`\nExample: `/getfile /home/user/file.mp4`",
+            quote=True
+        )
+
+    raw_path = parts[1].strip()
+    if len(raw_path) > 1 and raw_path[0] == raw_path[-1] and raw_path[0] in "\"'`":
+        raw_path = raw_path[1:-1]
+    path = os.path.expanduser(raw_path)
+
+    if not os.path.isabs(path):
+        return message.reply_text(
+            "⚠️ Please give an absolute path, e.g. `/getfile /home/user/file.mp4`.",
+            quote=True
+        )
+
+    logger.info(f"User {user_id} requested local file: '{path}'")
+
+    if not os.path.exists(path):
+        return message.reply_text(f"❌ Path not found:\n`{path}`", quote=True)
+    if os.path.isdir(path):
+        return message.reply_text(f"❌ That is a directory, not a file:\n`{path}`", quote=True)
+    if not os.path.isfile(path):
+        return message.reply_text(f"❌ Not a regular file:\n`{path}`", quote=True)
+    if not os.access(path, os.R_OK):
+        return message.reply_text(f"❌ Permission denied reading:\n`{path}`", quote=True)
+
+    try:
+        file_size = os.path.getsize(path)
+    except OSError as e:
+        return message.reply_text(f"❌ Could not read file size: {e}", quote=True)
+
+    if file_size == 0:
+        return message.reply_text(f"❌ File is empty:\n`{path}`", quote=True)
+    if file_size > TELEGRAM_MAX_UPLOAD:
+        return message.reply_text(
+            f"❌ File is too large to send as a bot ({format_size(file_size)} > 2 GB).",
+            quote=True
+        )
+
+    status_msg = message.reply_text(
+        f"📤 **Uploading:** `{os.path.basename(path)}`\n`[□□□□□□□□□□]` **0.0%**",
+        quote=True
+    )
+    submit_task(
+        _send_local_file_task,
+        client,
+        message.chat.id,
+        path,
+        file_size,
+        status_msg,
+        user_id
+    )
+
+
 def register_handlers(app: Client):
     logger.info("Registering bot message and callback query handlers...")
     app.on_message(filters.command("start"))(handle_start)
     app.on_message(filters.command("caption"))(handle_caption)
     app.on_message(filters.command("rename"))(handle_rename)
     app.on_message(filters.command("mode"))(handle_mode)
+    app.on_message(filters.command("getfile"))(handle_getfile)
+    app.on_message(filters.command("proxy"))(handle_proxy)
     app.on_message(filters.regex(r'https?://[^\s]+'))(handle_link)
-    app.on_message(filters.text & ~filters.command(["start", "caption", "rename", "mode"]))(handle_text)
+    app.on_message(
+        filters.text & ~filters.command(["start", "caption", "rename", "mode", "getfile", "proxy"])
+    )(handle_text)
     app.on_callback_query()(handle_callback)
     logger.info("All handlers registered successfully.")

@@ -29,6 +29,18 @@ COOKIES_FILE = (
 )
 
 
+# Proxy list configuration (runtime-managed with /proxy, persisted here)
+proxies_env = os.getenv("PROXIES_FILE", "proxies.txt")
+PROXIES_FILE = (
+    proxies_env
+    if os.path.isabs(proxies_env)
+    else os.path.join(BASE_DIR, proxies_env)
+)
+
+# How many proxies to try (round-robin) before falling back to a direct connection
+MAX_PROXY_ATTEMPTS = int(os.getenv("MAX_PROXY_ATTEMPTS", "3"))
+
+
 def get_cookie_file():
     if COOKIES_FILE and os.path.exists(COOKIES_FILE):
         return COOKIES_FILE
@@ -36,7 +48,8 @@ def get_cookie_file():
 
 
 def is_user_allowed(user_id):
+    # Fail closed: an empty ALLOWED_IDS denies everyone.
     if not allowed_ids:
-        return True
+        return False
     return user_id in allowed_ids
 
